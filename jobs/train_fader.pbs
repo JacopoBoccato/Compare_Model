@@ -1,0 +1,79 @@
+#!/bin/bash
+#PBS -N fader_sweep
+#PBS -l nodes=1:ppn=8
+#PBS -l walltime=24:00:00
+#PBS -l mem=64gb
+#PBS -q batch
+#PBS -j oe
+#PBS -o logs/fader_sweep.$PBS_JOBID.out
+
+# Change to the directory where you'll run the job (repo root)
+cd /home/jboccato/Projects/FaderNetworks
+
+# Load modules / activate conda env - adjust to your cluster
+module purge
+module load anaconda/3
+source activate fader-env || source activate /path/to/conda/envs/fader-env
+
+# Ensure training script is executable
+TRAIN_SCRIPT="${PWD}/train_fadernetworks_external.py"
+if [ ! -f "$TRAIN_SCRIPT" ]; then
+  echo "Training script not found: $TRAIN_SCRIPT"
+  exit 1
+fi
+
+# Path to data (X.npy and y.npy must be in this folder). Edit if needed.
+DATA_DIR="${PWD}/data_for_job"
+mkdir -p "$DATA_DIR"
+# Copy or generate your X.npy and y.npy into $DATA_DIR before running.
+# For example:
+# cp /somewhere/X.npy "$DATA_DIR/"
+# cp /somewhere/y.npy "$DATA_DIR/"
+
+cd "$DATA_DIR"
+
+# Architectures to sweep (strings of comma-separated hidden dims)
+# Example: encoder_configs=("256,128" "512,256,128")
+encoder_configs=("256,128" "512,256,128")
+decoder_configs=("128" "256,128")
+discriminator_configs=("128,64" "256,128,64")
+
+# Other hyperparameters
+EPOCHS=10
+BATCH_SIZE=64
+OUTROOT="${PWD}/../../artifacts"   # repository artifacts folder
+
+# Create log folder for this job
+JOB_LOG_DIR="${PWD}/../../logs/fader_sweep_${PBS_JOBID}"
+mkdir -p "$JOB_LOG_DIR"
+
+run_idx=0
+for enc in "${encoder_configs[@]}"; do
+  for dec in "${decoder_configs[@]}"; do
+    for dis in "${discriminator_configs[@]}"; do
+      run_idx=$((run_idx+1))
+      RUN_NAME="run_${run_idx}_enc-$(echo ${enc} | tr ',' '-')_dec-$(echo ${dec} | tr ',' '-')_dis-$(echo ${dis} | tr ',' '-')"
+      RUN_OUT="${OUTROOT}/fader_runs_${PBS_JOBID}/${RUN_NAME}"
+      mkdir -p "${RUN_OUT}"
+      echo "=== Starting ${RUN_NAME} ===" | tee -a "${JOB_LOG_DIR}/master.log"
+
+      # Optional: set a unique PYTHONHASHSEED / seed per run
+      SEED=$((1000 + run_idx))
+
+      # Run training (synchronously; remove 'wait' if you background jobs)
+      python "${TRAIN_SCRIPT}" --encoder "${enc}" --decoder "${dec}" --dis "${dis}" --epochs "${EPOCHS}" --batch_size "${BATCH_SIZE}" --outroot "${RUN_OUT}" > "${JOB_LOG_DIR}/${RUN_NAME}.out" 2>&1
+
+      RC=$?
+      if [ $RC -ne 0 ]; then
+        echo "Run ${RUN_NAME} failed with exit code ${RC}. See ${JOB_LOG_DIR}/${RUN_NAME}.out" | tee -a "${JOB_LOG_DIR}/master.log"
+      else
+        echo "Run ${RUN_NAME} finished successfully." | tee -a "${JOB_LOG_DIR}/master.log"
+      fi
+
+      # small pause to avoid hogging I/O
+      sleep 2
+    done
+  done
+done
+
+echo "All runs finished. Logs in ${JOB_LOG_DIR}" | tee -a "${JOB_LOG_DIR}/master.log"

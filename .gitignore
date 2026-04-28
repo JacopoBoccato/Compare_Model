@@ -1,0 +1,8 @@
+# Ignore generated artifacts
+/artifacts/
+*.npz
+*.h5
+
+# Byte-compiled / cache
+__pycache__/
+.pytest_cache/
