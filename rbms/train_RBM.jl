@@ -11,7 +11,9 @@ if nprocs() == 1
     @info "Found $ngpus GPUs"
     ngpus == 0 && error("No CUDA GPUs detected!")
 
-    addprocs(ngpus; exeflags="--project=@.")
+    project = Base.active_project()
+    project === nothing && error("Run Julia with --project pointing to an environment containing the required packages.")
+    addprocs(ngpus; exeflags="--project=$(project)")
 end
 
 @info "Workers launched: $(nworkers())"
@@ -23,28 +25,22 @@ end
 # ----------------------------------------------------------
 @everywhere begin
     using LinearAlgebra
-    using Statistics
     using Random
     using Distributions
 
-    using RestrictedBoltzmannMachines: RBM, Gaussian, PottsGumbel, Binary, ReLU, nsReLU,
-        log_pseudolikelihood, initialize!, sample_v_from_v, pcd!,
-        sample_h_from_v, standardize, gpu, cpu
+    using RestrictedBoltzmannMachines: RBM, Gaussian, Binary, initialize!, gpu, cpu
 
-    using Optimisers: Adam, setup
-    using Serialization
+    using Optimisers: Adam
     using AdvRBMs
     using JLD2
-    using DataFrames
-    using XLSX
-    using Optim
     using NPZ
 end
 
 # ----------------------------------------------------------
 # Load generated Python data
 # ----------------------------------------------------------
-param = npzread("artifacts/generated_data.npz")
+data_npz = get(ENV, "DATA_NPZ", "artifacts/generated_data.npz")
+param = npzread(data_npz)
 
 s = Vector{Float64}(param["s"])
 g = Vector{Float64}(param["g"])
@@ -84,8 +80,8 @@ n = length(s)
 
 Random.seed!(123)
 
-N = 10_000
-sigma = 0.5
+N = parse(Int, get(ENV, "N_PER_CLASS", "10000"))
+sigma = parse(Float64, get(ENV, "SIGMA", "0.5"))
 
 # X ~ N(0, C)
 μ1 = zeros(n)
@@ -111,9 +107,7 @@ println("size(train_data) = ", size(train_data))
 # ----------------------------------------------------------
 # Define adversarial direction q
 # ----------------------------------------------------------
-# I assume q is the direction g.
-# Change this line if your q should be something else.
-q = vcat(g, s)
+q = g
 
 @assert length(q) == size(train_data, 1)
 
@@ -184,7 +178,7 @@ q = vcat(g, s)
         mkpath(outdir)
     end
 
-    JLD2.@save fname rbm_cpu nhidden hidden_start hidden_range sigma
+    JLD2.save_object(fname, rbm_cpu)
 
     @info "Saved trained RBM: $fname"
 
@@ -198,9 +192,9 @@ hidden_start = 2
 
 # Vary the total number of hidden units.
 # The adversarial hidden range will be hidden_start:nhidden.
-hidden_sizes = [50, 100, 150, 250, 500]
+hidden_sizes = parse.(Int, split(get(ENV, "HIDDEN_SIZES", "50,100,150,250,500"), ","))
 
-outdir = "artifacts/rbms"
+outdir = get(ENV, "RBM_OUTDIR", "artifacts/rbms")
 mkpath(outdir)
 
 jobs = [

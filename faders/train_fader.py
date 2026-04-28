@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 """
-No-argument script that loads continuous `X.npy` and `y.npy` from the current
-working directory and runs training using `src` utilities. Optionally pass
-encoder/decoder/discriminator hidden-dim lists via CLI flags.
+Train dense FaderNetworks on the Gaussian-mixture experiment.
 
 Usage:
-  - Default (no args): place `X.npy` and `y.npy` in the current folder and run
-      python train_fadernetworks_external.py
-  - With custom architecture:
-      python train_fadernetworks_external.py --encoder 256,128 --decoder 128 --dis 128,64
+  python faders/train_fader.py --npz artifacts/generated_data.npz --sigma 0.5
+  python faders/train_fader.py --x X.npy --y y.npy --encoder 256,128 --decoder 128 --dis 128,64
 
 Outputs are saved under `artifacts/fader_runs_<timestamp>/run_...`.
 """
 import argparse
 import json
+import os
+import sys
 import time
 from pathlib import Path
+
 import numpy as np
 import torch
+
+FADER_REPO = Path(os.environ.get("FADER_REPO", "/home/jboccato/Projects/FaderNetworks"))
+if str(FADER_REPO) not in sys.path:
+    sys.path.insert(0, str(FADER_REPO))
 
 from src.loader import DataSampler
 from src.model import AutoEncoder, LatentDiscriminator, PatchDiscriminator, Classifier
 from src.training import Trainer
 from src.evaluation import Evaluator
+import src.utils as fader_utils
 from src.utils import initialize_exp
 
 
@@ -124,7 +128,7 @@ def build_params(name, seq_len, x_type, n_amino, batch_size, encoder_dims, decod
     p.n_epochs = 1
     p.epoch_size = 200
     p.lambda_ae = 1.0
-    p.lambda_lat_dis = 1.0
+    p.lambda_lat_dis = 1.0 if p.n_lat_dis else 0.0
     p.lambda_ptc_dis = 0.0
     p.lambda_clf_dis = 0.0
     p.lambda_schedule = 500000
@@ -152,8 +156,6 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     runroot = Path(outroot) / f"fader_runs_{timestamp}"
     runroot.mkdir(parents=True, exist_ok=True)
-    outdir = runroot / f"run_enc{encoder_dims[-1] if encoder_dims else 'auto'}"
-    outdir.mkdir(parents=True, exist_ok=True)
 
     # default dims if not provided
     if not encoder_dims:
@@ -163,12 +165,20 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
     if dis_dims is None:
         dis_dims = [64]
 
-    params = build_params(name=f"external", seq_len=seq_len, x_type="continuous",
+    enc_tag = "-".join(map(str, encoder_dims))
+    dec_tag = "-".join(map(str, decoder_dims))
+    dis_tag = "-".join(map(str, dis_dims)) if dis_dims else "none"
+    run_name = f"run_enc{enc_tag}_dec{dec_tag}_dis{dis_tag}"
+    outdir = runroot / run_name
+
+    fader_utils.MODELS_PATH = str(runroot)
+    params = build_params(name=run_name, seq_len=seq_len, x_type="continuous",
                           n_amino=n_amino, batch_size=batch_size,
                           encoder_dims=encoder_dims, decoder_dims=decoder_dims, dis_dims=dis_dims,
                           outdir=outdir, n_categories=n_categories)
 
     initialize_exp(params)
+    outdir = Path(params.dump_path)
 
     train_data = DataSampler(X, Y, params)
     valid_data = DataSampler(X, Y, params)
@@ -200,12 +210,21 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
     with open(outdir / "metrics.json", "w") as fh:
         json.dump({"last_eval": to_log}, fh, indent=2)
 
+    np.save(outdir / "X.npy", np.asarray(X_np, dtype=np.float32))
+    np.save(outdir / "y.npy", np.asarray(y_np, dtype=np.int64))
+
     print("Saved artifacts to:", outdir)
     return outdir
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--npz", type=str, default="", help="Path to .npz containing s, g, C. If provided, X/y are sampled from it.")
+    parser.add_argument("--sigma", type=float, default=0.5, help="Covariance spike strength in C + sigma * g g^T.")
+    parser.add_argument("--n_per_class", type=int, default=10_000, help="Samples per Gaussian class when using --npz.")
+    parser.add_argument("--seed", type=int, default=123, help="Random seed for sampling from --npz.")
+    parser.add_argument("--x", type=str, default="X.npy", help="Path to X.npy when --npz is not provided.")
+    parser.add_argument("--y", type=str, default="y.npy", help="Path to y.npy when --npz is not provided.")
     parser.add_argument("--encoder", type=str, default="", help="Comma-separated encoder hidden dims, e.g. '256,128'")
     parser.add_argument("--decoder", type=str, default="", help="Comma-separated decoder hidden dims, e.g. '128'")
     parser.add_argument("--dis", type=str, default="", help="Comma-separated discriminator hidden dims, e.g. '128,64'")
@@ -218,13 +237,27 @@ def main():
     decoder_dims = parse_dim_list(args.decoder)
     dis_dims = parse_dim_list(args.dis)
 
-    # load X.npy and y.npy from cwd
-    X_path = Path("X.npy")
-    y_path = Path("y.npy")
-    if not X_path.exists() or not y_path.exists():
-        raise FileNotFoundError("Please place continuous X.npy and y.npy in the current directory before running the script.")
-    X = np.load(X_path)
-    y = np.load(y_path)
+    if args.npz:
+        X, y, params = sample_gaussian_mixture_from_npz(
+            args.npz,
+            sigma=args.sigma,
+            n_per_class=args.n_per_class,
+            seed=args.seed,
+        )
+        print(
+            "Sampled Gaussian mixture from "
+            f"{args.npz}: X={X.shape}, y={y.shape}, sigma={params['sigma']}"
+        )
+    else:
+        X_path = Path(args.x)
+        y_path = Path(args.y)
+        if not X_path.exists() or not y_path.exists():
+            raise FileNotFoundError(
+                "Provide --npz, or provide existing --x and --y .npy files."
+            )
+        X = np.load(X_path)
+        y = np.load(y_path)
+
     if X.ndim != 2:
         raise ValueError("X must be continuous 2D array (N, D)")
     if y.ndim != 1:

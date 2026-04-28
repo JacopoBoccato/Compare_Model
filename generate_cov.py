@@ -21,8 +21,8 @@ import numpy as np
 def generate_nonparallel_vectors(n: int, tol: float = 1e-8, max_tries: int = 1000):
     """Generate two random vectors `s` and `g` in R^n that are not parallel.
 
-    Both vectors are returned with their original lengths (not forced to unit length).
-    If random attempts produce an (almost) parallel pair, we orthogonalize the second vector.
+    Both vectors are normalized to unit norm before returning. If random attempts
+    produce an (almost) parallel pair, we orthogonalize the second vector.
     """
     if n < 1:
         raise ValueError("n must be >= 1")
@@ -40,7 +40,7 @@ def generate_nonparallel_vectors(n: int, tol: float = 1e-8, max_tries: int = 100
             continue
         cos_angle = abs(np.dot(s, g) / (s_norm * g_norm))
         if cos_angle < 1.0 - tol:
-            return s, g
+            return s / s_norm, g / g_norm
 
     # Fallback: make g orthogonal to s (ensures non-parallel)
     g = np.random.randn(n)
@@ -51,7 +51,7 @@ def generate_nonparallel_vectors(n: int, tol: float = 1e-8, max_tries: int = 100
         g = np.zeros(n)
         idx = 0 if np.argmax(np.abs(s)) != 0 else 1 % n
         g[idx] = 1.0
-    return s, g
+    return s / s_norm, g / np.linalg.norm(g)
 
 
 def generate_covariance(n: int, eps: float = 1e-8):
