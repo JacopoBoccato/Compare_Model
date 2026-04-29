@@ -12,8 +12,9 @@
 
 set -euo pipefail
 
-REPO_ROOT="${REPO_ROOT:-/home/jboccato/Projects/Compare_Model}"
-FADER_REPO="${FADER_REPO:-/home/jboccato/Projects/FaderNetworks}"
+REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/home/jboccato/Projects/Compare_Model}}"
+DEFAULT_FADER_REPO="$(dirname "${REPO_ROOT}")/FaderNetworks"
+FADER_REPO="${FADER_REPO:-${DEFAULT_FADER_REPO}}"
 DATA_NPZ="${DATA_NPZ:-${REPO_ROOT}/artifacts/generated_data.npz}"
 OUTROOT="${OUTROOT:-${REPO_ROOT}/artifacts/faders}"
 SIGMA="${SIGMA:-0.5}"

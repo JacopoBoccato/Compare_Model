@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-FADER_REPO = Path(os.environ.get("FADER_REPO", "/home/jboccato/Projects/FaderNetworks"))
+FADER_REPO = Path(os.environ.get("FADER_REPO", "/lustre/fswork/projects/rech/qwy/urv52bu/Fader_RNA/FaderNetworks"))
 if str(FADER_REPO) not in sys.path:
     sys.path.insert(0, str(FADER_REPO))
 

@@ -143,7 +143,7 @@ q = g
     rbm_gpu = gpu(rbm)
 
     data_gpu = cu(Float32.(train_data))
-    q_gpu = cu(Float32.(q))
+    q_gpu = reshape(cu(Float32.(q)), :, 1)
 
     initialize!(rbm_gpu, data_gpu)
 
