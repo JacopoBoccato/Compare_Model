@@ -13,11 +13,14 @@
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-/home/jboccato/Projects/Compare_Model}"
-DATA_NPZ="${DATA_NPZ:-${REPO_ROOT}/artifacts/generated_data.npz}"
+DATA_DIR="${DATA_DIR:-${REPO_ROOT}/artifacts/data}"
+DATA_NPZ="${DATA_NPZ:-}"
 RBM_OUTDIR="${RBM_OUTDIR:-${REPO_ROOT}/artifacts/rbms}"
-SIGMA="${SIGMA:-0.5}"
+SIGMA="${SIGMA:-}"
 N_PER_CLASS="${N_PER_CLASS:-10000}"
-HIDDEN_SIZES="${HIDDEN_SIZES:-50,100,150,250,500}"
+SEED="${SEED:-123}"
+RBM_HIDDEN_UNITS="${RBM_HIDDEN_UNITS:-100}"
+HIDDEN_START="${HIDDEN_START:-2}"
 
 mkdir -p "${REPO_ROOT}/logs" "${RBM_OUTDIR}"
 cd "${REPO_ROOT}"
@@ -34,10 +37,12 @@ export JULIA_CUDA_SYSTEM=true
 
 echo "Hostname = $HOSTNAME"
 echo "REPO_ROOT = ${REPO_ROOT}"
+echo "DATA_DIR = ${DATA_DIR}"
 echo "DATA_NPZ = ${DATA_NPZ}"
 echo "RBM_OUTDIR = ${RBM_OUTDIR}"
+echo "RBM_HIDDEN_UNITS = ${RBM_HIDDEN_UNITS}"
 nvidia-smi
 
-export DATA_NPZ RBM_OUTDIR SIGMA N_PER_CLASS HIDDEN_SIZES
+export DATA_DIR DATA_NPZ RBM_OUTDIR SIGMA N_PER_CLASS SEED RBM_HIDDEN_UNITS HIDDEN_START
 
 julia --project="/lustre/fswork/projects/rech/qwy/urv52bu/julia_envs/my_project" rbms/train_RBM.jl

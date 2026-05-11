@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Train dense FaderNetworks on the Gaussian-mixture experiment.
+Train dense FaderNetworks on Gaussian-mixture datasets.
 
 Usage:
-  python faders/train_fader.py --npz artifacts/generated_data.npz --sigma 0.5
-  python faders/train_fader.py --x X.npy --y y.npy --encoder 256,128 --decoder 128 --dis 128,64
+  python faders/train_fader.py --data_dir artifacts/data
+  python faders/train_fader.py --npz artifacts/data/generated_data.npz
 
-Outputs are saved under `artifacts/fader_runs_<timestamp>/run_...`.
+By default this trains two FaderNetworks per dataset. Control their structures
+with --encoder1/--decoder1/--dis1 and --encoder2/--decoder2/--dis2.
 """
 import argparse
 import json
@@ -38,17 +39,18 @@ def parse_dim_list(s):
 
 def sample_gaussian_mixture_from_npz(
     filename,
-    sigma,
+    sigma=None,
     n_per_class=10_000,
     seed=None,
     jitter=1e-8,
     shuffle=True,
 ):
-    """Load `s`, `g`, `C` from an .npz file and sample the two Gaussian classes.
+    """Load `s`, `g`, `sigma`, and `C` from an .npz file and sample classes.
 
     Class 0 is sampled from N(0, C).  Class 1 is sampled from
     N(s, C + sigma * g g^T).  The vectors `s` and `g` are normalized to
-    Euclidean norm 1 before sampling.
+    Euclidean norm 1 before sampling.  If `sigma` is provided, it explicitly
+    overrides the scalar saved in the dataset.
 
     Returns
     -------
@@ -60,12 +62,18 @@ def sample_gaussian_mixture_from_npz(
         Loaded `s`, `g`, `C`, and the two covariance matrices.
     """
     with np.load(filename) as data:
-        missing = [key for key in ("s", "g", "C") if key not in data]
+        missing = [key for key in ("s", "g", "sigma", "C") if key not in data]
         if missing:
-            raise KeyError(f"Missing keys in {filename}: {missing}. Expected 's', 'g', and 'C'.")
+            raise KeyError(
+                f"Missing keys in {filename}: {missing}. Expected 's', 'g', 'sigma', and 'C'."
+            )
         s = np.asarray(data["s"], dtype=np.float64).reshape(-1)
         g = np.asarray(data["g"], dtype=np.float64).reshape(-1)
+        dataset_sigma = float(np.asarray(data["sigma"]).reshape(()))
         C = np.asarray(data["C"], dtype=np.float64)
+
+    if sigma is not None:
+        dataset_sigma = float(sigma)
 
     if C.ndim != 2 or C.shape[0] != C.shape[1]:
         raise ValueError(f"C must be a square matrix, got shape {C.shape}.")
@@ -85,7 +93,7 @@ def sample_gaussian_mixture_from_npz(
     g = g / g_norm
 
     C0 = 0.5 * (C + C.T) + float(jitter) * np.eye(d)
-    C1 = C0 + float(sigma) * np.outer(g, g)
+    C1 = C0 + dataset_sigma * np.outer(g, g)
 
     rng = np.random.default_rng(seed)
     X0 = rng.multivariate_normal(mean=np.zeros(d), cov=C0, size=int(n_per_class))
@@ -101,7 +109,7 @@ def sample_gaussian_mixture_from_npz(
         X = X[perm]
         y = y[perm]
 
-    params = {"s": s, "g": g, "C": C, "cov0": C0, "cov1": C1, "sigma": float(sigma)}
+    params = {"s": s, "g": g, "C": C, "cov0": C0, "cov1": C1, "sigma": dataset_sigma}
     return X, y, params
 
 
@@ -143,7 +151,44 @@ def build_params(name, seq_len, x_type, n_amino, batch_size, encoder_dims, decod
     return p
 
 
-def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, epochs=5, batch_size=64, outroot="artifacts"):
+def safe_name(path):
+    return Path(path).stem.replace(" ", "_")
+
+
+def discover_datasets(data_dir):
+    root = Path(data_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Dataset directory does not exist: {root}")
+
+    datasets = []
+    for npz_path in sorted(root.glob("*.npz")):
+        datasets.append({"kind": "npz", "name": safe_name(npz_path), "npz": npz_path})
+
+    for subdir in sorted(p for p in root.iterdir() if p.is_dir()):
+        x_path = subdir / "X.npy"
+        y_path = subdir / "y.npy"
+        if x_path.exists() and y_path.exists():
+            datasets.append({"kind": "xy", "name": safe_name(subdir), "x": x_path, "y": y_path})
+
+    if not datasets:
+        raise FileNotFoundError(
+            f"No datasets found in {root}. Expected .npz files or subdirectories containing X.npy and y.npy."
+        )
+    return datasets
+
+
+def train_run(
+    X_np,
+    y_np,
+    encoder_dims=None,
+    decoder_dims=None,
+    dis_dims=None,
+    epochs=5,
+    batch_size=64,
+    outroot="artifacts",
+    dataset_name="dataset",
+    config_name="fader",
+):
     # inputs are numpy arrays (continuous X and integer y)
     X = torch.from_numpy(np.asarray(X_np)).float()
     y = np.asarray(y_np).astype(int).ravel()
@@ -154,7 +199,7 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
     n_categories = Y.shape[1]
 
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    runroot = Path(outroot) / f"fader_runs_{timestamp}"
+    runroot = Path(outroot) / dataset_name / f"fader_runs_{timestamp}"
     runroot.mkdir(parents=True, exist_ok=True)
 
     # default dims if not provided
@@ -168,7 +213,7 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
     enc_tag = "-".join(map(str, encoder_dims))
     dec_tag = "-".join(map(str, decoder_dims))
     dis_tag = "-".join(map(str, dis_dims)) if dis_dims else "none"
-    run_name = f"run_enc{enc_tag}_dec{dec_tag}_dis{dis_tag}"
+    run_name = f"{config_name}_enc{enc_tag}_dec{dec_tag}_dis{dis_tag}"
     outdir = runroot / run_name
 
     fader_utils.MODELS_PATH = str(runroot)
@@ -208,7 +253,18 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
 
     trainer.save_model('final')
     with open(outdir / "metrics.json", "w") as fh:
-        json.dump({"last_eval": to_log}, fh, indent=2)
+        json.dump(
+            {
+                "dataset": dataset_name,
+                "config": config_name,
+                "encoder": encoder_dims,
+                "decoder": decoder_dims,
+                "discriminator": dis_dims,
+                "last_eval": to_log,
+            },
+            fh,
+            indent=2,
+        )
 
     np.save(outdir / "X.npy", np.asarray(X_np, dtype=np.float32))
     np.save(outdir / "y.npy", np.asarray(y_np, dtype=np.int64))
@@ -219,55 +275,84 @@ def train_run(X_np, y_np, encoder_dims=None, decoder_dims=None, dis_dims=None, e
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--npz", type=str, default="", help="Path to .npz containing s, g, C. If provided, X/y are sampled from it.")
-    parser.add_argument("--sigma", type=float, default=0.5, help="Covariance spike strength in C + sigma * g g^T.")
+    parser.add_argument("--data_dir", type=str, default="artifacts/data", help="Directory containing datasets. Uses every .npz plus every subdirectory with X.npy/y.npy.")
+    parser.add_argument("--npz", type=str, default="", help="Path to one .npz containing s, g, sigma, and C. Overrides --data_dir.")
+    parser.add_argument("--sigma", type=float, default=None, help="Optional override for the dataset's saved sigma in C + sigma * g g^T.")
     parser.add_argument("--n_per_class", type=int, default=10_000, help="Samples per Gaussian class when using --npz.")
     parser.add_argument("--seed", type=int, default=123, help="Random seed for sampling from --npz.")
-    parser.add_argument("--x", type=str, default="X.npy", help="Path to X.npy when --npz is not provided.")
-    parser.add_argument("--y", type=str, default="y.npy", help="Path to y.npy when --npz is not provided.")
-    parser.add_argument("--encoder", type=str, default="", help="Comma-separated encoder hidden dims, e.g. '256,128'")
-    parser.add_argument("--decoder", type=str, default="", help="Comma-separated decoder hidden dims, e.g. '128'")
-    parser.add_argument("--dis", type=str, default="", help="Comma-separated discriminator hidden dims, e.g. '128,64'")
+    parser.add_argument("--x", type=str, default="", help="Path to X.npy for a single array dataset.")
+    parser.add_argument("--y", type=str, default="", help="Path to y.npy for a single array dataset.")
+    parser.add_argument("--encoder1", type=str, default="256,128", help="Comma-separated encoder hidden dims for FaderNetwork 1.")
+    parser.add_argument("--decoder1", type=str, default="128", help="Comma-separated decoder hidden dims for FaderNetwork 1.")
+    parser.add_argument("--dis1", type=str, default="128,64", help="Comma-separated discriminator hidden dims for FaderNetwork 1.")
+    parser.add_argument("--encoder2", type=str, default="512,256,128", help="Comma-separated encoder hidden dims for FaderNetwork 2.")
+    parser.add_argument("--decoder2", type=str, default="256,128", help="Comma-separated decoder hidden dims for FaderNetwork 2.")
+    parser.add_argument("--dis2", type=str, default="256,128,64", help="Comma-separated discriminator hidden dims for FaderNetwork 2.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--outroot", type=str, default="artifacts")
+    parser.add_argument("--outroot", type=str, default="artifacts/faders")
     args = parser.parse_args()
 
-    encoder_dims = parse_dim_list(args.encoder)
-    decoder_dims = parse_dim_list(args.decoder)
-    dis_dims = parse_dim_list(args.dis)
+    fader_configs = [
+        ("fader1", parse_dim_list(args.encoder1), parse_dim_list(args.decoder1), parse_dim_list(args.dis1)),
+        ("fader2", parse_dim_list(args.encoder2), parse_dim_list(args.decoder2), parse_dim_list(args.dis2)),
+    ]
 
     if args.npz:
-        X, y, params = sample_gaussian_mixture_from_npz(
-            args.npz,
-            sigma=args.sigma,
-            n_per_class=args.n_per_class,
-            seed=args.seed,
-        )
-        print(
-            "Sampled Gaussian mixture from "
-            f"{args.npz}: X={X.shape}, y={y.shape}, sigma={params['sigma']}"
-        )
-    else:
+        datasets = [{"kind": "npz", "name": safe_name(args.npz), "npz": Path(args.npz)}]
+    elif args.x or args.y:
+        if not args.x or not args.y:
+            raise ValueError("Provide both --x and --y for an array dataset.")
         X_path = Path(args.x)
         y_path = Path(args.y)
         if not X_path.exists() or not y_path.exists():
-            raise FileNotFoundError(
-                "Provide --npz, or provide existing --x and --y .npy files."
+            raise FileNotFoundError("The paths provided with --x and --y must both exist.")
+        datasets = [{"kind": "xy", "name": safe_name(X_path.parent), "x": X_path, "y": y_path}]
+    else:
+        datasets = discover_datasets(args.data_dir)
+
+    outputs = []
+    for dataset_idx, dataset in enumerate(datasets):
+        if dataset["kind"] == "npz":
+            X, y, params = sample_gaussian_mixture_from_npz(
+                dataset["npz"],
+                sigma=args.sigma,
+                n_per_class=args.n_per_class,
+                seed=args.seed + dataset_idx,
             )
-        X = np.load(X_path)
-        y = np.load(y_path)
+            print(
+                "Sampled Gaussian mixture from "
+                f"{dataset['npz']}: X={X.shape}, y={y.shape}, sigma={params['sigma']}"
+            )
+        else:
+            X = np.load(dataset["x"])
+            y = np.load(dataset["y"])
+            print(f"Loaded arrays from {dataset['x']} and {dataset['y']}: X={X.shape}, y={y.shape}")
 
-    if X.ndim != 2:
-        raise ValueError("X must be continuous 2D array (N, D)")
-    if y.ndim != 1:
-        raise ValueError("y must be 1D integer labels")
+        if X.ndim != 2:
+            raise ValueError("X must be continuous 2D array (N, D)")
+        if y.ndim != 1:
+            raise ValueError("y must be 1D integer labels")
 
-    outdir = train_run(X, y, encoder_dims=encoder_dims, decoder_dims=decoder_dims, dis_dims=dis_dims,
-                       epochs=args.epochs, batch_size=args.batch_size, outroot=args.outroot)
-    print("Done. Artifacts in:", outdir)
+        for config_name, encoder_dims, decoder_dims, dis_dims in fader_configs:
+            outdir = train_run(
+                X,
+                y,
+                encoder_dims=encoder_dims,
+                decoder_dims=decoder_dims,
+                dis_dims=dis_dims,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                outroot=args.outroot,
+                dataset_name=dataset["name"],
+                config_name=config_name,
+            )
+            outputs.append(str(outdir))
+
+    print("Done. Artifacts in:")
+    for outdir in outputs:
+        print("  ", outdir)
 
 
 if __name__ == "__main__":
-    import argparse
     main()

@@ -15,14 +15,21 @@ set -euo pipefail
 REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-/home/jboccato/Projects/Compare_Model}}"
 DEFAULT_FADER_REPO="$(dirname "${REPO_ROOT}")/FaderNetworks"
 FADER_REPO="${FADER_REPO:-${DEFAULT_FADER_REPO}}"
-DATA_NPZ="${DATA_NPZ:-${REPO_ROOT}/artifacts/generated_data.npz}"
+DATA_DIR="${DATA_DIR:-${REPO_ROOT}/artifacts/data}"
+DATA_NPZ="${DATA_NPZ:-}"
 OUTROOT="${OUTROOT:-${REPO_ROOT}/artifacts/faders}"
-SIGMA="${SIGMA:-0.5}"
+SIGMA="${SIGMA:-}"
 N_PER_CLASS="${N_PER_CLASS:-10000}"
 SEED="${SEED:-123}"
 EPOCHS="${EPOCHS:-10}"
 BATCH_SIZE="${BATCH_SIZE:-64}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+FADER1_ENCODER="${FADER1_ENCODER:-256,128}"
+FADER1_DECODER="${FADER1_DECODER:-128}"
+FADER1_DIS="${FADER1_DIS:-128,64}"
+FADER2_ENCODER="${FADER2_ENCODER:-512,256,128}"
+FADER2_DECODER="${FADER2_DECODER:-256,128}"
+FADER2_DIS="${FADER2_DIS:-256,128,64}"
 
 mkdir -p "${REPO_ROOT}/logs" "${OUTROOT}"
 cd "${REPO_ROOT}"
@@ -35,29 +42,35 @@ export FADER_REPO
 echo "Hostname = ${HOSTNAME}"
 echo "REPO_ROOT = ${REPO_ROOT}"
 echo "FADER_REPO = ${FADER_REPO}"
+echo "DATA_DIR = ${DATA_DIR}"
 echo "DATA_NPZ = ${DATA_NPZ}"
 echo "OUTROOT = ${OUTROOT}"
+echo "FADER1 = enc:${FADER1_ENCODER} dec:${FADER1_DECODER} dis:${FADER1_DIS}"
+echo "FADER2 = enc:${FADER2_ENCODER} dec:${FADER2_DECODER} dis:${FADER2_DIS}"
 nvidia-smi || true
 
-encoder_configs=("256,128" "512,256,128")
-decoder_configs=("128" "256,128")
-discriminator_configs=("128,64" "256,128,64")
+cmd=(
+  "${PYTHON_BIN}" faders/train_fader.py
+  --data_dir "${DATA_DIR}"
+  --n_per_class "${N_PER_CLASS}"
+  --seed "${SEED}"
+  --encoder1 "${FADER1_ENCODER}"
+  --decoder1 "${FADER1_DECODER}"
+  --dis1 "${FADER1_DIS}"
+  --encoder2 "${FADER2_ENCODER}"
+  --decoder2 "${FADER2_DECODER}"
+  --dis2 "${FADER2_DIS}"
+  --epochs "${EPOCHS}"
+  --batch_size "${BATCH_SIZE}"
+  --outroot "${OUTROOT}"
+)
 
-for enc in "${encoder_configs[@]}"; do
-  for dec in "${decoder_configs[@]}"; do
-    for dis in "${discriminator_configs[@]}"; do
-      echo "=== Fader run enc=${enc} dec=${dec} dis=${dis} ==="
-      "${PYTHON_BIN}" faders/train_fader.py \
-        --npz "${DATA_NPZ}" \
-        --sigma "${SIGMA}" \
-        --n_per_class "${N_PER_CLASS}" \
-        --seed "${SEED}" \
-        --encoder "${enc}" \
-        --decoder "${dec}" \
-        --dis "${dis}" \
-        --epochs "${EPOCHS}" \
-        --batch_size "${BATCH_SIZE}" \
-        --outroot "${OUTROOT}"
-    done
-  done
-done
+if [[ -n "${DATA_NPZ}" ]]; then
+  cmd+=(--npz "${DATA_NPZ}")
+fi
+
+if [[ -n "${SIGMA}" ]]; then
+  cmd+=(--sigma "${SIGMA}")
+fi
+
+"${cmd[@]}"

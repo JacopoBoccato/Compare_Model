@@ -37,16 +37,9 @@ end
 end
 
 # ----------------------------------------------------------
-# Load generated Python data
+# Dataset loading and sampling
 # ----------------------------------------------------------
-data_npz = get(ENV, "DATA_NPZ", "artifacts/generated_data.npz")
-param = npzread(data_npz)
-
-s = Vector{Float64}(param["s"])
-g = Vector{Float64}(param["g"])
-C = Matrix{Float64}(param["C"])
-
-function normalize_if_needed(v; atol=1e-8)
+@everywhere function normalize_if_needed(v; atol=1e-8)
     nv = norm(v)
 
     if isapprox(nv, 1.0; atol=atol)
@@ -58,72 +51,86 @@ function normalize_if_needed(v; atol=1e-8)
     return v / nv
 end
 
-println("norm(s) before = ", norm(s))
-println("norm(g) before = ", norm(g))
+@everywhere function npz_scalar_float(param, key::String)
+    haskey(param, key) || error("Missing key '$key' in dataset. Expected s, g, sigma, and C.")
+    value = param[key]
+    if value isa Number
+        return Float64(value)
+    end
+    return Float64(only(value))
+end
 
-s = normalize_if_needed(s)
-g = normalize_if_needed(g)
+@everywhere function sample_gaussian_mixture(data_npz::String, sigma_override::Union{Nothing,Float64}, n_per_class::Int, seed::Int)
+    param = npzread(data_npz)
 
-println("norm(s) after = ", norm(s))
-println("norm(g) after = ", norm(g))
+    s = normalize_if_needed(Vector{Float64}(param["s"]))
+    g = normalize_if_needed(Vector{Float64}(param["g"]))
+    sigma = sigma_override === nothing ? npz_scalar_float(param, "sigma") : sigma_override
+    C = Matrix{Float64}(param["C"])
 
-@assert isapprox(norm(s), 1.0; atol=1e-8)
-@assert isapprox(norm(g), 1.0; atol=1e-8)
+    n = length(s)
 
-# ----------------------------------------------------------
-# Generate Gaussian samples
-# ----------------------------------------------------------
-n = length(s)
+    @assert length(g) == n
+    @assert size(C) == (n, n)
+    @assert isapprox(norm(s), 1.0; atol=1e-8)
+    @assert isapprox(norm(g), 1.0; atol=1e-8)
 
-@assert length(g) == n
-@assert size(C) == (n, n)
+    Random.seed!(seed)
 
-Random.seed!(123)
+    # X ~ N(0, C)
+    dist1 = MvNormal(zeros(n), Symmetric(C))
+    X = rand(dist1, n_per_class)   # size n × N
 
-N = parse(Int, get(ENV, "N_PER_CLASS", "10000"))
-sigma = parse(Float64, get(ENV, "SIGMA", "0.5"))
+    # Y ~ N(s, C + sigma * g*g')
+    dist2 = MvNormal(s, Symmetric(C + sigma * (g * g')))
+    Y = rand(dist2, n_per_class)   # size n × N
 
-# X ~ N(0, C)
-μ1 = zeros(n)
-Σ1 = Symmetric(C)
+    # Training data: each column is a sample. q is the adversarial direction.
+    train_data = hcat(X, Y)
+    q = g
 
-dist1 = MvNormal(μ1, Σ1)
-X = rand(dist1, N)   # size n × N
+    @assert length(q) == size(train_data, 1)
 
-# Y ~ N(s, C + sigma * g*g')
-μ2 = s
-Σ2 = Symmetric(C + sigma * (g * g'))
+    return train_data, q, sigma
+end
 
-dist2 = MvNormal(μ2, Σ2)
-Y = rand(dist2, N)   # size n × N
+function dataset_files()
+    data_npz = get(ENV, "DATA_NPZ", "")
+    if data_npz != ""
+        isfile(data_npz) || error("DATA_NPZ does not exist: $data_npz")
+        return [data_npz]
+    end
 
-# Training data: each column is a sample
-train_data = hcat(X, Y)
+    data_dir = get(ENV, "DATA_DIR", "artifacts/data")
+    isdir(data_dir) || error("Dataset directory does not exist: $data_dir")
 
-println("size(X) = ", size(X))
-println("size(Y) = ", size(Y))
-println("size(train_data) = ", size(train_data))
+    files = sort(filter(f -> endswith(lowercase(f), ".npz"), readdir(data_dir; join=true)))
+    isempty(files) && error("No .npz datasets found in $data_dir")
+    return files
+end
 
-# ----------------------------------------------------------
-# Define adversarial direction q
-# ----------------------------------------------------------
-q = g
-
-@assert length(q) == size(train_data, 1)
+function dataset_name(path::String)
+    return splitext(basename(path))[1]
+end
 
 # ----------------------------------------------------------
 # Define model-training task
 # ----------------------------------------------------------
 @everywhere function train_rbm_job(
+    data_npz::String,
     fname::String,
     nhidden::Int,
     hidden_start::Int,
     gpu_id::Int,
-    train_data,
-    q,
+    sigma_override::Union{Nothing,Float64},
+    n_per_class::Int,
+    seed::Int,
 )
 
     CUDA.device!(gpu_id)
+
+    train_data, q, sigma = sample_gaussian_mixture(data_npz, sigma_override, n_per_class, seed)
+    @info "Loaded $data_npz with train_data size=$(size(train_data)) and sigma=$sigma"
 
     nvisible = size(train_data, 1)
 
@@ -188,46 +195,57 @@ end
 # ----------------------------------------------------------
 # Job definitions
 # ----------------------------------------------------------
-hidden_start = 2
-
-# Vary the total number of hidden units.
-# The adversarial hidden range will be hidden_start:nhidden.
-hidden_sizes = parse.(Int, split(get(ENV, "HIDDEN_SIZES", "50,100,150,250,500"), ","))
-
+hidden_start = parse(Int, get(ENV, "HIDDEN_START", "2"))
+nhidden = parse(Int, get(ENV, "RBM_HIDDEN_UNITS", "100"))
 outdir = get(ENV, "RBM_OUTDIR", "artifacts/rbms")
+n_per_class = parse(Int, get(ENV, "N_PER_CLASS", "10000"))
+sigma_env = strip(get(ENV, "SIGMA", ""))
+sigma_override = isempty(sigma_env) ? nothing : parse(Float64, sigma_env)
+base_seed = parse(Int, get(ENV, "SEED", "123"))
+
 mkpath(outdir)
+
+datasets = dataset_files()
 
 jobs = [
     (
-        joinpath(outdir, "Binary_hidden_$(nhidden)_start_$(hidden_start).jld2"),
+        data_npz,
+        joinpath(
+            outdir,
+            dataset_name(data_npz),
+            "Binary_hidden_$(nhidden)_start_$(hidden_start).jld2",
+        ),
         nhidden,
+        base_seed + dataset_idx - 1,
     )
-    for nhidden in hidden_sizes
+    for (dataset_idx, data_npz) in enumerate(datasets)
 ]
 
 println("Jobs:")
-for (fname, nhidden) in jobs
-    println("  $fname with nhidden=$nhidden and hidden_range=$(hidden_start):$(nhidden)")
+for (data_npz, fname, job_nhidden, seed) in jobs
+    println("  dataset=$data_npz -> $fname with nhidden=$job_nhidden, hidden_range=$(hidden_start):$(job_nhidden), seed=$seed")
 end
 
 # ----------------------------------------------------------
 # Multi-GPU Dispatch
 # ----------------------------------------------------------
-@everywhere function run_job_chunk(jobs_chunk, gpu_id, hidden_start, train_data, q)
+@everywhere function run_job_chunk(jobs_chunk, gpu_id, hidden_start, sigma_override, n_per_class)
     CUDA.device!(gpu_id)
 
     @info "Worker $(myid()) bound to GPU $gpu_id"
 
-    for (fname, nhidden) in jobs_chunk
+    for (data_npz, fname, nhidden, seed) in jobs_chunk
         @info "[Worker $(myid())] starting $fname on GPU=$gpu_id"
 
         train_rbm_job(
+            data_npz,
             fname,
             nhidden,
             hidden_start,
             gpu_id,
-            train_data,
-            q,
+            sigma_override,
+            n_per_class,
+            seed,
         )
 
         @info "[Worker $(myid())] finished $fname on GPU=$gpu_id"
@@ -257,8 +275,8 @@ for (chunk_idx, pid) in enumerate(wks)
             job_chunks[chunk_idx],
             gpu_id,
             hidden_start,
-            train_data,
-            q,
+            sigma_override,
+            n_per_class,
         )
     )
 end
